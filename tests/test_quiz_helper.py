@@ -1,7 +1,10 @@
 import base64
+import io
 import json
 import tempfile
+import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -112,6 +115,123 @@ class QuizHelperTests(unittest.TestCase):
         self.assertEqual(first.answer_text, "一")
         self.assertTrue(second.duplicate)
         self.assertEqual(urlopen.call_count, 4)
+
+    def test_timed_out_decision_leaves_question_retryable(self):
+        question = '{"question":"功亏___篑","options":["二","一","三"],"search_query":"功亏篑"}'
+        evidence = {"results": [{"title": "成语", "snippet": "功亏一篑"}]}
+        responses = [model_response(question), FakeResponse(evidence),
+                     urllib.error.URLError(TimeoutError("test network timeout")),
+                     model_response(question), FakeResponse(evidence), model_response("2")]
+        seen = set()
+        with patch("quiz_helper.urllib.request.urlopen", side_effect=responses) as urlopen:
+            with self.assertRaises(quiz_helper.ApiTimeoutError) as raised:
+                quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                          seen_questions=seen)
+            self.assertEqual(raised.exception.stage, "decision")
+            self.assertEqual(seen, set())
+            retry = quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                              seen_questions=seen)
+        self.assertEqual(retry.answer_text, "一")
+        self.assertFalse(retry.duplicate)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(urlopen.call_count, 6)
+
+    def test_forced_retry_bypasses_completed_question(self):
+        seen = {quiz_helper.question_key("功亏___篑", ("二", "一", "三"))}
+        responses = [
+            model_response('{"question":"功亏___篑","options":["二","一","三"]}'),
+            FakeResponse({"results": [{"title": "成语", "snippet": "功亏一篑"}]}),
+            model_response("2"),
+        ]
+        with patch("quiz_helper.urllib.request.urlopen", side_effect=responses) as urlopen:
+            answer = quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                               seen_questions=seen, bypass_duplicate=True)
+        self.assertEqual(answer.answer_text, "一")
+        self.assertEqual(urlopen.call_count, 3)
+
+    def test_late_vision_response_does_not_start_search(self):
+        clock = [0.0]
+
+        def late_question(*_args):
+            clock[0] = 9.0
+            return {"question": "功亏___篑", "options": ["二", "一", "三"]}
+
+        seen = set()
+        with patch("quiz_helper.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("quiz_helper._read_question", side_effect=late_question), \
+             patch("quiz_helper._search_evidence") as search:
+            with self.assertRaises(quiz_helper.ApiTimeoutError) as raised:
+                quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                          timeout=8, seen_questions=seen)
+        self.assertEqual(raised.exception.stage, "vision")
+        search.assert_not_called()
+        self.assertEqual(seen, set())
+
+    def test_cancelled_vision_does_not_start_search(self):
+        cancelled = threading.Event()
+
+        def cancelled_question(*_args):
+            cancelled.set()
+            return {"question": "功亏___篑", "options": ["二", "一", "三"]}
+
+        seen = set()
+        with patch("quiz_helper._read_question", side_effect=cancelled_question), \
+             patch("quiz_helper._search_evidence") as search:
+            with self.assertRaises(quiz_helper.AnalysisCancelled):
+                quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                          seen_questions=seen, cancel_event=cancelled)
+        search.assert_not_called()
+        self.assertEqual(seen, set())
+
+    def test_cancel_before_analysis_skips_network(self):
+        cancelled = threading.Event()
+        cancelled.set()
+        with patch("quiz_helper.urllib.request.urlopen") as urlopen:
+            with self.assertRaises(quiz_helper.AnalysisCancelled):
+                quiz_helper.analyze_image(self.screenshot, api_key="test-key", cancel_event=cancelled)
+        urlopen.assert_not_called()
+
+    def test_http_failure_log_has_stage_status_but_no_secret(self):
+        responses = [
+            model_response('{"question":"功亏___篑","options":["二","一","三"]}'),
+            urllib.error.HTTPError(quiz_helper.SEARCH_URL, 429, "secret-response-body", {},
+                                   io.BytesIO(b'{"error":{"message":"secret-response-body"}}')),
+        ]
+        seen = set()
+        with patch("quiz_helper.urllib.request.urlopen", side_effect=responses), \
+             self.assertLogs("weread_quiz", level="INFO") as logs:
+            with self.assertRaises(quiz_helper.ApiRequestError) as raised:
+                quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                          seen_questions=seen, request_id="session-7")
+        self.assertEqual(raised.exception.stage, "search")
+        self.assertEqual(raised.exception.status, 429)
+        self.assertEqual(seen, set())
+        logged = "\n".join(logs.output)
+        self.assertIn("stage=search", logged)
+        self.assertIn("http_status=429", logged)
+        self.assertIn("job=session-7", logged)
+        self.assertNotIn("secret-response-body", logged)
+        self.assertNotIn("test-key", logged)
+
+    def test_insufficient_budget_after_search_skips_decision(self):
+        clock = [0.0]
+
+        def slow_search(*_args):
+            clock[0] = 7.8
+            return [{"title": "成语", "snippet": "功亏一篑"}]
+
+        seen = set()
+        with patch("quiz_helper.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("quiz_helper._read_question", return_value={
+                 "question": "功亏___篑", "options": ["二", "一", "三"]}), \
+             patch("quiz_helper._search_evidence", side_effect=slow_search), \
+             patch("quiz_helper._post_json") as post:
+            with self.assertRaises(quiz_helper.ApiTimeoutError) as raised:
+                quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True,
+                                          timeout=8, seen_questions=seen)
+        self.assertEqual(raised.exception.stage, "decision")
+        self.assertEqual(seen, set())
+        post.assert_not_called()
 
     def test_rejects_empty_model_response(self):
         with self.assertRaisesRegex(RuntimeError, "没有返回"):

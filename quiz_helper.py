@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Protocol, TypeVar
 
 
 API_URL = "https://api.deepseek.com/responses"
@@ -20,6 +21,69 @@ DEFAULT_MODEL = "deepseek-flash"
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 SUPPORTED_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 LOGGER = logging.getLogger("weread_quiz")
+_T = TypeVar("_T")
+
+
+class CancellationEvent(Protocol):
+    def is_set(self) -> bool: ...
+
+
+class AnalysisCancelled(Exception):
+    """The screen or session changed; this result must no longer be used."""
+
+
+class ApiTimeoutError(TimeoutError):
+    def __init__(self, stage: str):
+        self.stage = stage
+        super().__init__(f"{_stage_label(stage)}超时，本题已停止分析。")
+
+
+class ApiRequestError(RuntimeError):
+    def __init__(self, message: str, *, stage: str = "", status: int | None = None):
+        self.stage = stage
+        self.status = status
+        super().__init__(message)
+
+
+def _stage_label(stage: str) -> str:
+    return {"vision": "识题", "search": "搜索", "decision": "答案判断"}.get(stage, "请求")
+
+
+def _check_active(deadline: float, cancel_event: CancellationEvent | None,
+                  stage: str, *, minimum_remaining: float = 0) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise AnalysisCancelled("画面或会话已变化，已丢弃本题分析。")
+    if deadline - time.monotonic() <= minimum_remaining:
+        raise ApiTimeoutError(stage)
+
+
+def _run_stage(stage: str, deadline: float, cancel_event: CancellationEvent | None,
+               operation: Callable[[], _T], *, request_id: str | int | None = None) -> _T:
+    started = time.monotonic()
+    try:
+        _check_active(deadline, cancel_event, stage, minimum_remaining=0.5)
+        LOGGER.info("API stage started stage=%s remaining=%.2fs job=%s", stage, deadline - started, request_id)
+        result = operation()
+        _check_active(deadline, cancel_event, stage)
+    except AnalysisCancelled:
+        LOGGER.info("API stage cancelled stage=%s elapsed=%.2fs job=%s",
+                    stage, time.monotonic() - started, request_id)
+        raise
+    except Exception as exc:
+        # Do not log exception text, response bodies, headers, or request payloads.
+        LOGGER.warning("API stage failed stage=%s elapsed=%.2fs error_type=%s http_status=%s job=%s",
+                       stage, time.monotonic() - started, type(exc).__name__, getattr(exc, "status", None), request_id)
+        if isinstance(exc, TimeoutError):
+            raise ApiTimeoutError(stage) from exc
+        if isinstance(exc, ApiRequestError):
+            exc.stage = stage
+            raise
+        raise ApiRequestError(f"{_stage_label(stage)}失败（{type(exc).__name__}）。", stage=stage) from exc
+    if stage == "search" and isinstance(result, list):
+        LOGGER.info("Search completed results=%d elapsed=%.2fs job=%s", len(result), time.monotonic() - started, request_id)
+    else:
+        LOGGER.info("%s completed elapsed=%.2fs job=%s", stage.capitalize(), time.monotonic() - started, request_id)
+    return result
 
 VISION_PROMPT = """读取微信读书截图中当前一道题及从上到下的全部选项。选项可能是单字、笔画或符号，尤其要分清“一、二、三”。
 只返回 JSON 对象，格式为 {"question":"题干", "options":["第一项","第二项"], "search_query":"用于搜索答案的简短中文关键词"}。
@@ -92,13 +156,13 @@ def _post_json(url: str, payload: dict, api_key: str, deadline: float) -> dict:
         with urllib.request.urlopen(request, timeout=remaining) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode("utf-8")).get("error", {}).get("message", "")
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            detail = ""
-        raise RuntimeError(f"DeepSeek 接口返回 HTTP {exc.code}：{detail or exc.reason}") from exc
+        # The body may echo sensitive request data; retain only the HTTP status.
+        exc.close()
+        raise ApiRequestError(f"DeepSeek 接口返回 HTTP {exc.code}。", status=exc.code) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"无法连接 DeepSeek 接口：{exc.reason}") from exc
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError("DeepSeek 请求超时。") from exc
+        raise ApiRequestError("无法连接 DeepSeek 接口。") from exc
 
 
 def _read_question(image_url: str, api_key: str, model: str, deadline: float) -> dict:
@@ -133,6 +197,8 @@ def _search_evidence(question: dict, api_key: str, deadline: float) -> list[dict
 def analyze_image(
     path: str | Path, *, api_key: str, model: str = DEFAULT_MODEL,
     timeout: float = 25, quick: bool = False, seen_questions: set[str] | None = None,
+    bypass_duplicate: bool = False, cancel_event: CancellationEvent | None = None,
+    request_id: str | int | None = None,
 ) -> QuizResult:
     if not api_key.strip():
         raise ValueError("请先在程序中保存 DeepSeek API 密钥。")
@@ -140,9 +206,8 @@ def analyze_image(
         raise ValueError("当前识图流程只支持 deepseek-flash，请把模型改回 deepseek-flash。")
     deadline = time.monotonic() + timeout
     image_url = image_data_url(path)
-    stage_started = time.monotonic()
-    question = _read_question(image_url, api_key, model, deadline)
-    LOGGER.info("Vision completed elapsed=%.2fs", time.monotonic() - stage_started)
+    question = _run_stage("vision", deadline, cancel_event,
+                          lambda: _read_question(image_url, api_key, model, deadline), request_id=request_id)
     stem = str(question.get("question") or "").strip()
     options = question.get("options")
     if not stem or not isinstance(options, list) or not 2 <= len(options) <= 4:
@@ -153,39 +218,46 @@ def analyze_image(
     options_tuple = tuple(options)
     key = question_key(stem, options_tuple)
     if seen_questions is not None:
-        if key in seen_questions:
+        if not bypass_duplicate and key in seen_questions:
             return QuizResult(stem, options_tuple, "", duplicate=True)
-        seen_questions.add(key)
-    stage_started = time.monotonic()
-    results = _search_evidence(question, api_key, deadline)
-    LOGGER.info("Search completed results=%d elapsed=%.2fs", len(results), time.monotonic() - stage_started)
+
+    def complete(result: QuizResult) -> QuizResult:
+        _check_active(deadline, cancel_event, "decision")
+        if seen_questions is not None:
+            seen_questions.add(key)
+        return result
+
+    results = _run_stage("search", deadline, cancel_event,
+                         lambda: _search_evidence(question, api_key, deadline), request_id=request_id)
     if not results:
-        return QuizResult(stem, options_tuple, "无法判断")
+        return complete(QuizResult(stem, options_tuple, "无法判断"))
     evidence = [{"title": str(item.get("title", ""))[:120],
                  "snippet": str(item.get("snippet", ""))[:350],
                  "url": str(item.get("url", ""))}
                 for item in results[:3]]
-    stage_started = time.monotonic()
-    response = _post_json(API_URL, {
-        "model": model,
-        "input": [{"role": "user", "content": [{"type": "input_text", "text":
-            (QUICK_PROMPT if quick else DETAIL_PROMPT) + "\n题目和搜索结果：\n" +
-            json.dumps({"question": stem, "options": options, "search_results": evidence}, ensure_ascii=False)
-        }]}],
-        "reasoning": {"effort": "none"},
-        "max_output_tokens": 40 if quick else 350,
-    }, api_key, deadline)
-    LOGGER.info("Decision completed elapsed=%.2fs", time.monotonic() - stage_started)
-    answer = extract_text(response)
+
+    def decide() -> str:
+        response = _post_json(API_URL, {
+            "model": model,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text":
+                (QUICK_PROMPT if quick else DETAIL_PROMPT) + "\n题目和搜索结果：\n" +
+                json.dumps({"question": stem, "options": options, "search_results": evidence}, ensure_ascii=False)
+            }]}],
+            "reasoning": {"effort": "none"},
+            "max_output_tokens": 40 if quick else 350,
+        }, api_key, deadline)
+        return extract_text(response)
+
+    answer = _run_stage("decision", deadline, cancel_event, decide, request_id=request_id)
     if quick:
         match = re.fullmatch(r"\s*([0-4])\s*", answer)
         if not match or match.group(1) == "0" or int(match.group(1)) > len(options):
-            return QuizResult(stem, options_tuple, "无法判断")
+            return complete(QuizResult(stem, options_tuple, "无法判断"))
         index = int(match.group(1))
-        return QuizResult(stem, options_tuple, options[index - 1], index)
+        return complete(QuizResult(stem, options_tuple, options[index - 1], index))
     sources = [item["url"] for item in evidence if item["url"].startswith(("https://", "http://"))]
     details = answer + ("\n搜索来源：\n" + "\n".join(sources) if sources else "")
     match = re.search(r"建议：第\s*([1-4])\s*个?选项", answer)
     index = int(match.group(1)) if match and int(match.group(1)) <= len(options) else None
-    return QuizResult(stem, options_tuple, options[index - 1] if index else "无法判断",
-                      index, details)
+    return complete(QuizResult(stem, options_tuple, options[index - 1] if index else "无法判断",
+                               index, details))

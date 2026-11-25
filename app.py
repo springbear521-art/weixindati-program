@@ -16,17 +16,16 @@ from tkinter import filedialog, messagebox, ttk
 
 from desktop_capture import (
     activate_window, capture_window, f8_pressed, list_windows, read_window_frame,
-    save_frame, set_dpi_awareness, signature_difference,
+    set_dpi_awareness,
 )
 from credential_store import load_key, save_key
-from quiz_helper import DEFAULT_MODEL, QuizResult, analyze_image
+from quiz_helper import DEFAULT_MODEL, QuizResult, analyze_image, question_key
+from quiz_monitor import QuizMonitor
 
 
 QUICK_BUDGET_SECONDS = 8.5
 EXPECTED_QUESTION_COUNT = 12
 MONITOR_INTERVAL_SECONDS = 0.25
-STABLE_DIFFERENCE = 0.003
-NEW_QUESTION_DIFFERENCE = 0.03
 WINDOW_STATE = Path(__file__).with_name(".window_state.json")
 LOG_PATH = Path(__file__).with_name("logs") / "quiz.log"
 
@@ -69,6 +68,7 @@ class QuizApp(tk.Tk):
         self.monitor_id = 0
         self.monitor_stop = threading.Event()
         self.monitor_events: queue.Queue = queue.Queue()
+        self.monitor_engine: QuizMonitor | None = None
         self.monitor_status = tk.StringVar(value="等待题目变化")
         self.monitor_answer = tk.StringVar(value="等待题目")
         self.events: queue.Queue = queue.Queue()
@@ -405,6 +405,11 @@ class QuizApp(tk.Tk):
         monitor_id = self.monitor_id
         self.monitor_stop = threading.Event()
         self.force_capture = threading.Event()
+        engine = QuizMonitor(key, model,
+                             lambda generation, kind, value: self.monitor_events.put(
+                                 (monitor_id, generation, kind, value)),
+                             budget=QUICK_BUDGET_SECONDS)
+        self.monitor_engine = engine
         self.session_results.clear()
         self.monitoring = True
         self._busy(False)
@@ -413,7 +418,7 @@ class QuizApp(tk.Tk):
         self.status.set("自动监测中；请在小程序中开始答题。")
         LOGGER.info("Monitor started hwnd=%s", hwnd)
         threading.Thread(target=self._monitor_loop,
-                         args=(monitor_id, self.monitor_stop, hwnd, key, model), daemon=True).start()
+                         args=(monitor_id, self.monitor_stop, hwnd, engine, self.force_capture), daemon=True).start()
 
     def _show_monitor_view(self) -> None:
         self.saved_geometry = self.geometry()
@@ -427,101 +432,41 @@ class QuizApp(tk.Tk):
             self.monitor_status.set("正在读取当前画面")
 
     def _monitor_loop(self, monitor_id: int, stop: threading.Event, hwnd: int,
-                      key: str, model: str) -> None:
-        previous: bytes | None = None
-        submitted: bytes | None = None
-        change_started: float | None = None
-        seen_questions: set[str] = set()
-        stable_frames = 0
-        blank_frames = 0
+                      engine: QuizMonitor, force: threading.Event) -> None:
         try:
             while not stop.is_set():
                 frame = read_window_frame(hwnd)
-                signature = frame.signature
-                if submitted is None:
-                    # Establish a baseline before the quiz starts; do not analyze the start screen.
-                    submitted = signature
-                if max(signature) - min(signature) < 20:
-                    blank_frames += 1
-                    if blank_frames == 8:
-                        self.monitor_events.put((monitor_id, "blank", None))
-                    stable_frames = 0
-                    previous = signature
-                    change_started = None
-                    stop.wait(MONITOR_INTERVAL_SECONDS)
-                    continue
-                blank_frames = 0
-                if previous is not None and signature_difference(previous, signature) <= STABLE_DIFFERENCE:
-                    stable_frames += 1
-                else:
-                    stable_frames = 0
-                previous = signature
-                change = signature_difference(submitted, signature)
-                if change >= NEW_QUESTION_DIFFERENCE:
-                    if change_started is None:
-                        change_started = time.monotonic()
-                else:
-                    change_started = None
-                forced = self.force_capture.is_set()
-                if forced or (stable_frames >= 1 and change >= NEW_QUESTION_DIFFERENCE):
-                    detection_delay = time.monotonic() - change_started if change_started is not None else 0.0
-                    self.force_capture.clear()
-                    submitted = signature
-                    stable_frames = 0
-                    change_started = None
-                    path = save_frame(frame)
-                    self.monitor_events.put((monitor_id, "analyzing", None))
-                    LOGGER.info("Question trigger forced=%s visual_change=%.4f detection_delay=%.2fs",
-                                forced, change, detection_delay)
-                    started = time.monotonic()
-                    try:
-                        answer = analyze_image(path, api_key=key, model=model,
-                                               timeout=QUICK_BUDGET_SECONDS - 0.3, quick=True,
-                                               seen_questions=seen_questions)
-                    except Exception as exc:
-                        path.unlink(missing_ok=True)
-                        LOGGER.warning("Question analysis failed type=%s elapsed=%.2fs", type(exc).__name__, time.monotonic() - started)
-                        if "timed out" in str(exc).lower() or isinstance(exc, TimeoutError):
-                            self.monitor_events.put((monitor_id, "timeout", None))
-                            continue
-                        raise
-                    elapsed = time.monotonic() - started
-                    if answer.duplicate:
-                        path.unlink(missing_ok=True)
-                        LOGGER.info("Duplicate question skipped question=%r elapsed=%.2fs", answer.question, elapsed)
-                        self.monitor_events.put((monitor_id, "duplicate", None))
-                        continue
-                    LOGGER.info("Question analyzed question=%r answer=%r index=%s elapsed=%.2fs",
-                                answer.question, answer.answer_text, answer.answer_index, elapsed)
-                    if elapsed > QUICK_BUDGET_SECONDS or stop.is_set():
-                        path.unlink(missing_ok=True)
-                        if not stop.is_set():
-                            self.monitor_events.put((monitor_id, "timeout", None))
-                    else:
-                        self.monitor_events.put((monitor_id, "answer", (path, answer, elapsed)))
+                forced = force.is_set()
+                force.clear()
+                engine.tick(frame, forced=forced)
                 stop.wait(MONITOR_INTERVAL_SECONDS)
         except Exception as exc:
             if not stop.is_set():
                 LOGGER.error("Monitor stopped unexpectedly type=%s", type(exc).__name__)
-                self.monitor_events.put((monitor_id, "error", str(exc)))
+                self.monitor_events.put((monitor_id, engine.current_id, "error", str(exc)))
+        finally:
+            engine.close()
 
     def _poll_monitor_events(self) -> None:
         while True:
             try:
-                monitor_id, kind, value = self.monitor_events.get_nowait()
+                monitor_id, generation, kind, value = self.monitor_events.get_nowait()
             except queue.Empty:
                 break
-            if monitor_id != self.monitor_id or not self.monitoring:
-                if kind == "answer":
-                    value[0].unlink(missing_ok=True)
+            if monitor_id != self.monitor_id or not self.monitoring or self.monitor_engine is None \
+                    or generation != self.monitor_engine.current_id:
+                continue
+            if kind in ("answer", "duplicate") and (self.monitor_engine.change_started is not None
+                                                     or self.monitor_engine.blank_frames > 0):
                 continue
             if kind == "analyzing":
                 self.monitor_answer.set("搜索中…")
                 self.monitor_status.set("已发现新题，正在识别和搜索")
+            elif kind == "changing":
+                self.monitor_answer.set("画面切换中…")
+                self.monitor_status.set("等待新题画面稳定")
             elif kind == "answer":
-                path, answer, elapsed = value
-                self.captures.append(path)
-                self.image_path.set(str(path))
+                answer, elapsed = value
                 self.monitor_answer.set(answer.answer_text)
                 self.monitor_status.set(f"识图与搜索 {elapsed:.1f} 秒；请立即核对并点选")
                 self._result(answer.answer_text, quick=True)
@@ -532,10 +477,14 @@ class QuizApp(tk.Tk):
                     self.monitor_status.set("第 12 题答案已显示；12 秒后自动汇总")
                     self.after(12000, lambda: self._finish_completed_session(session_id))
             elif kind == "duplicate":
+                self.monitor_answer.set(value.answer_text if value else "等待新题")
                 self.monitor_status.set("同一题已识别，继续等待新题")
             elif kind == "timeout":
                 self.monitor_answer.set("已超时")
                 self.monitor_status.set("本题未及时返回；继续监测下一题")
+            elif kind == "request_error":
+                self.monitor_answer.set("请求失败")
+                self.monitor_status.set("可点“立即识别当前题”重试；请检查网络与密钥")
             elif kind == "blank":
                 self.monitor_answer.set("未看到题目")
                 self.monitor_status.set("截图似乎空白；请检查小程序窗口是否可见")
@@ -554,6 +503,8 @@ class QuizApp(tk.Tk):
         self.monitoring = False
         self.monitor_id += 1
         self.monitor_stop.set()
+        if self.monitor_engine is not None:
+            self.monitor_engine.close()
         self.attributes("-topmost", False)
         self.monitor_frame.pack_forget()
         self.main_frame.pack(fill="both", expand=True)
@@ -567,9 +518,12 @@ class QuizApp(tk.Tk):
     def _record_answer(self, answer: QuizResult) -> None:
         if not answer.question or answer.duplicate:
             return
-        if not any(item.question == answer.question and item.options == answer.options
-                   for item in self.session_results):
-            self.session_results.append(answer)
+        key = question_key(answer.question, answer.options)
+        for index, item in enumerate(self.session_results):
+            if question_key(item.question, item.options) == key:
+                self.session_results[index] = answer
+                return
+        self.session_results.append(answer)
 
     def _print_session_summary(self) -> None:
         print("\n=== 本次答题：题目与答案 ===", flush=True)
@@ -578,7 +532,9 @@ class QuizApp(tk.Tk):
         for number, item in enumerate(self.session_results, 1):
             suffix = f"（第{item.answer_index}项）" if item.answer_index else ""
             print(f"{number}. {item.question} → {item.answer_text}{suffix}", flush=True)
-        print(f"共 {len(self.session_results)} 题。\n", flush=True)
+        answered = sum(item.answer_index is not None for item in self.session_results)
+        print(f"共记录 {len(self.session_results)} 题；给出建议 {answered} 题，"
+              f"无法判断 {len(self.session_results) - answered} 题。\n", flush=True)
         self.session_results.clear()
 
     def close(self) -> None:
@@ -593,9 +549,7 @@ class QuizApp(tk.Tk):
         except OSError:
             LOGGER.warning("Could not save main window geometry")
         while not self.monitor_events.empty():
-            _monitor_id, kind, value = self.monitor_events.get_nowait()
-            if kind == "answer":
-                value[0].unlink(missing_ok=True)
+            self.monitor_events.get_nowait()
         self.run_id += 1
         while not self.events.empty():
             run_id, kind, value, done, discard = self.events.get_nowait()
