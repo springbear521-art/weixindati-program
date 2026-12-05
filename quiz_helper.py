@@ -8,6 +8,7 @@ import logging
 import mimetypes
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -90,7 +91,8 @@ VISION_PROMPT = """读取微信读书截图中当前一道题及从上到下的�
 填空题的 search_query 应包含空格前后的字和“填空”或“成语”。看不清题干或选项时，对应字段留空；不要编造。"""
 
 QUICK_PROMPT = """这是限时 12 秒的选择题。根据题干、选项和已搜索到的网页摘要，判断从上到下第几个选项正确。
-只输出 1、2、3 或 4；搜索结果不足以判断时只输出 0。不要输出其他文字。"""
+只返回 JSON 对象，格式为 {"answer_index":2}。answer_index 必须是整数，表示从上到下的选项序号。
+搜索结果不足以判断时返回 {"answer_index":0}。不要添加解释、其他字段或猜测不存在的选项。"""
 
 DETAIL_PROMPT = """根据已识别题目和网页搜索摘要给出建议。若证据不足，明确写无法判断。
 严格按四行输出：
@@ -108,6 +110,45 @@ class QuizResult:
     answer_index: int | None = None
     details: str = ""
     duplicate: bool = False
+    failure_reason: str = ""
+
+
+def _parse_quick_answer(text: str, option_count: int) -> tuple[int | None, str, str]:
+    """Accept a structured index or an unambiguous legacy label, never an embedded number."""
+    value = unicodedata.normalize("NFKC", text).strip()
+    fence = re.fullmatch(r"```(?:json)?\s*\n?([\s\S]*?)\s*```", value, re.IGNORECASE)
+    if fence:
+        value = fence.group(1).strip()
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and set(parsed) == {"answer_index"} and type(parsed["answer_index"]) is int:
+        index, response_format = parsed["answer_index"], "json"
+    elif type(parsed) is int:
+        index, response_format = parsed, "number"
+    else:
+        if value in ("无法判断", "证据不足"):
+            return None, "model_abstained", "abstain"
+        match = re.fullmatch(r"(?:(?:正确答案|答案|建议|选项)\s*[:：]?\s*)?"
+                             r"(?:第\s*(\d+)\s*(?:个选项|选项|项)|(\d+))[。.!！]?", value)
+        if not match:
+            return None, "invalid_format", "unknown"
+        index, response_format = int(match.group(1) or match.group(2)), "labelled"
+    if index == 0:
+        return None, "model_abstained", response_format
+    if not 1 <= index <= option_count:
+        return None, "out_of_range", response_format
+    return index, "", response_format
+
+
+def _failure_result(stem: str, options: tuple[str, ...], reason: str,
+                    request_id: str | int | None) -> QuizResult:
+    labels = {"unreadable_question": "题目未识清", "unreadable_options": "选项未识清",
+              "no_search_results": "未搜到有效结果", "model_abstained": "证据不足",
+              "invalid_format": "答案解析失败", "out_of_range": "答案序号越界"}
+    LOGGER.info("Question unresolved job=%s reason=%s option_count=%d", request_id, reason, len(options))
+    return QuizResult(stem, options, labels[reason], failure_reason=reason)
 
 
 def question_key(question: str, options: tuple[str, ...]) -> str:
@@ -210,11 +251,13 @@ def analyze_image(
                           lambda: _read_question(image_url, api_key, model, deadline), request_id=request_id)
     stem = str(question.get("question") or "").strip()
     options = question.get("options")
-    if not stem or not isinstance(options, list) or not 2 <= len(options) <= 4:
-        return QuizResult(stem, (), "无法判断")
+    if not stem:
+        return _failure_result(stem, (), "unreadable_question", request_id)
+    if not isinstance(options, list) or not 2 <= len(options) <= 4:
+        return _failure_result(stem, (), "unreadable_options", request_id)
     options = [str(option).strip() for option in options]
     if any(not option for option in options):
-        return QuizResult(stem, tuple(options), "无法判断")
+        return _failure_result(stem, tuple(options), "unreadable_options", request_id)
     options_tuple = tuple(options)
     key = question_key(stem, options_tuple)
     if seen_questions is not None:
@@ -223,37 +266,42 @@ def analyze_image(
 
     def complete(result: QuizResult) -> QuizResult:
         _check_active(deadline, cancel_event, "decision")
-        if seen_questions is not None:
+        if seen_questions is not None and result.failure_reason not in ("invalid_format", "out_of_range"):
             seen_questions.add(key)
         return result
 
     results = _run_stage("search", deadline, cancel_event,
                          lambda: _search_evidence(question, api_key, deadline), request_id=request_id)
     if not results:
-        return complete(QuizResult(stem, options_tuple, "无法判断"))
+        return complete(_failure_result(stem, options_tuple, "no_search_results", request_id))
     evidence = [{"title": str(item.get("title", ""))[:120],
                  "snippet": str(item.get("snippet", ""))[:350],
                  "url": str(item.get("url", ""))}
                 for item in results[:3]]
 
     def decide() -> str:
-        response = _post_json(API_URL, {
+        payload = {
             "model": model,
             "input": [{"role": "user", "content": [{"type": "input_text", "text":
                 (QUICK_PROMPT if quick else DETAIL_PROMPT) + "\n题目和搜索结果：\n" +
                 json.dumps({"question": stem, "options": options, "search_results": evidence}, ensure_ascii=False)
             }]}],
             "reasoning": {"effort": "none"},
-            "max_output_tokens": 40 if quick else 350,
-        }, api_key, deadline)
+            "max_output_tokens": 80 if quick else 350,
+        }
+        if quick:
+            payload["text"] = {"format": {"type": "json_object"}}
+        response = _post_json(API_URL, payload, api_key, deadline)
         return extract_text(response)
 
     answer = _run_stage("decision", deadline, cancel_event, decide, request_id=request_id)
     if quick:
-        match = re.fullmatch(r"\s*([0-4])\s*", answer)
-        if not match or match.group(1) == "0" or int(match.group(1)) > len(options):
-            return complete(QuizResult(stem, options_tuple, "无法判断"))
-        index = int(match.group(1))
+        index, reason, response_format = _parse_quick_answer(answer, len(options))
+        # Log only classification and counts, never raw model output or credentials.
+        LOGGER.info("Decision parsed job=%s format=%s index=%s reason=%s output_chars=%d option_count=%d",
+                    request_id, response_format, index, reason or "answered", len(answer), len(options))
+        if reason:
+            return complete(_failure_result(stem, options_tuple, reason, request_id))
         return complete(QuizResult(stem, options_tuple, options[index - 1], index))
     sources = [item["url"] for item in evidence if item["url"].startswith(("https://", "http://"))]
     details = answer + ("\n搜索来源：\n" + "\n".join(sources) if sources else "")

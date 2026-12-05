@@ -185,7 +185,7 @@ class QuizMonitor:
                 self.emit(job.number, "duplicate", cached)
             else:
                 self.display_result = result
-                if result.question and result.options:
+                if result.question and result.options and result.failure_reason not in ("invalid_format", "out_of_range"):
                     key = question_key(result.question, result.options)
                     self.seen.add(key)
                     self.answers[key] = result

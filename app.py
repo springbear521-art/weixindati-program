@@ -468,7 +468,8 @@ class QuizApp(tk.Tk):
             elif kind == "answer":
                 answer, elapsed = value
                 self.monitor_answer.set(answer.answer_text)
-                self.monitor_status.set(f"识图与搜索 {elapsed:.1f} 秒；请立即核对并点选")
+                action = "请立即核对并点选" if answer.answer_index is not None else "可点“立即识别当前题”重试"
+                self.monitor_status.set(f"识图与搜索 {elapsed:.1f} 秒；{action}")
                 self._result(answer.answer_text, quick=True)
                 self.status.set(f"自动识别完成，用时 {elapsed:.1f} 秒。")
                 self._record_answer(answer)
@@ -534,7 +535,14 @@ class QuizApp(tk.Tk):
             print(f"{number}. {item.question} → {item.answer_text}{suffix}", flush=True)
         answered = sum(item.answer_index is not None for item in self.session_results)
         print(f"共记录 {len(self.session_results)} 题；给出建议 {answered} 题，"
-              f"无法判断 {len(self.session_results) - answered} 题。\n", flush=True)
+              f"未给建议 {len(self.session_results) - answered} 题。", flush=True)
+        unresolved: dict[str, int] = {}
+        for item in self.session_results:
+            if item.answer_index is None:
+                unresolved[item.answer_text] = unresolved.get(item.answer_text, 0) + 1
+        if unresolved:
+            print("未给建议的原因：" + "；".join(f"{label} {count} 题" for label, count in unresolved.items()), flush=True)
+        print(flush=True)
         self.session_results.clear()
 
     def close(self) -> None:

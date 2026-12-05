@@ -67,6 +67,7 @@ class QuizHelperTests(unittest.TestCase):
                 self.assertEqual(payload["query"], "功亏 篑 成语 填空")
                 return FakeResponse({"results": [{"title": "成语解释", "snippet": "功亏一篑", "url": "https://example.org/idiom"}]})
             self.assertEqual(request.full_url, quiz_helper.API_URL)
+            self.assertEqual(payload["text"]["format"]["type"], "json_object")
             self.assertIn("功亏一篑", payload["input"][0]["content"][0]["text"])
             return model_response("2")
 
@@ -88,7 +89,8 @@ class QuizHelperTests(unittest.TestCase):
         ]
         with patch("quiz_helper.urllib.request.urlopen", side_effect=responses) as urlopen:
             answer = quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True)
-        self.assertEqual(answer.answer_text, "无法判断")
+        self.assertEqual(answer.answer_text, "未搜到有效结果")
+        self.assertEqual(answer.failure_reason, "no_search_results")
         self.assertEqual(urlopen.call_count, 2)
 
     def test_unreadable_question_skips_search(self):
@@ -96,7 +98,8 @@ class QuizHelperTests(unittest.TestCase):
             '{"question":"","options":[],"search_query":""}'
         )) as urlopen:
             answer = quiz_helper.analyze_image(self.screenshot, api_key="test-key", quick=True)
-        self.assertEqual(answer.answer_text, "无法判断")
+        self.assertEqual(answer.answer_text, "题目未识清")
+        self.assertEqual(answer.failure_reason, "unreadable_question")
         self.assertEqual(urlopen.call_count, 1)
 
     def test_duplicate_question_does_not_search_again(self):
@@ -240,6 +243,53 @@ class QuizHelperTests(unittest.TestCase):
     def test_rejects_non_flash_model_with_image(self):
         with self.assertRaisesRegex(ValueError, "deepseek-flash"):
             quiz_helper.analyze_image(self.screenshot, api_key="test-key", model="deepseek-v4-pro")
+
+    def test_parses_only_unambiguous_answer_formats(self):
+        for output in ['{"answer_index":2}', '2', '第2项', '答案：2', '建议：第2个选项',
+                       '２', '```json\n{"answer_index":2}\n```', '2。']:
+            with self.subTest(output=output):
+                index, reason, _ = quiz_helper._parse_quick_answer(output, 3)
+                self.assertEqual((index, reason), (2, ""))
+        for output in ['0', '{"answer_index":0}', '证据不足']:
+            with self.subTest(output=output):
+                self.assertEqual(quiz_helper._parse_quick_answer(output, 3)[1], "model_abstained")
+        for output in ['4', '{"answer_index":9}', '-1']:
+            with self.subTest(output=output):
+                self.assertEqual(quiz_helper._parse_quick_answer(output, 3)[1], "out_of_range")
+        for output in ['第2项或第3项', '不是2，应该是3', '2.0', 'true', '{"answer_index":true}',
+                       '{"answer_index":"2"}', '{"answer_index":2,"alternative":3}', '答案是2026年', '']:
+            with self.subTest(output=output):
+                self.assertEqual(quiz_helper._parse_quick_answer(output, 3)[1], "invalid_format")
+
+    def test_distinguishes_decision_failures_without_logging_raw_response(self):
+        for output, label, reason in [
+            ('{"answer_index":0}', '证据不足', 'model_abstained'),
+            ('secret-response test-key', '答案解析失败', 'invalid_format'),
+            ('{"answer_index":4}', '答案序号越界', 'out_of_range'),
+        ]:
+            with self.subTest(reason=reason):
+                responses = [model_response('{"question":"题目","options":["甲","乙","丙"]}'),
+                             FakeResponse({"results":[{"snippet":"相关摘要"}]}), model_response(output)]
+                seen = set()
+                with patch('quiz_helper.urllib.request.urlopen', side_effect=responses), \
+                     self.assertLogs('weread_quiz', level='INFO') as logs:
+                    result = quiz_helper.analyze_image(self.screenshot, api_key='test-key', quick=True,
+                                                       seen_questions=seen, request_id='case-1')
+                self.assertEqual((result.answer_text, result.failure_reason), (label, reason))
+                self.assertIsNone(result.answer_index)
+                self.assertEqual(bool(seen), reason == 'model_abstained')
+                logged = '\n'.join(logs.output)
+                self.assertIn('job=case-1', logged)
+                self.assertIn('reason=' + reason, logged)
+                self.assertNotIn('secret-response', logged)
+                self.assertNotIn('test-key', logged)
+
+    def test_labelled_answer_maps_to_actual_option_text(self):
+        responses = [model_response('{"question":"水果","options":["苹果","橘子"]}'),
+                     FakeResponse({"results":[{"snippet":"相关摘要"}]}), model_response('第2项')]
+        with patch('quiz_helper.urllib.request.urlopen', side_effect=responses):
+            result = quiz_helper.analyze_image(self.screenshot, api_key='test-key', quick=True)
+        self.assertEqual((result.answer_index, result.answer_text, result.failure_reason), (2, '橘子', ''))
 
 
 if __name__ == "__main__":

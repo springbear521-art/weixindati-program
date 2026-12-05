@@ -192,6 +192,25 @@ class MonitorTests(unittest.TestCase):
             self.pump(monitor, frame(100), lambda: any(e[1] == "answer" for e in self.events))
         self.assertFalse(monitor.jobs)
 
+    def test_parse_failure_does_not_mark_question_as_completed(self):
+        snapshots = []
+
+        def analyze(_path, **kwargs):
+            snapshots.append(set(kwargs['seen_questions']))
+            if len(snapshots) == 1:
+                return QuizResult('题目', ('甲', '乙'), '答案解析失败', failure_reason='invalid_format')
+            return QuizResult('题目', ('甲', '乙'), '乙', 2)
+
+        monitor = self.engine(analyze)
+        monitor.tick(frame(100), forced=True)
+        self.pump(monitor, frame(100), lambda: len([e for e in self.events if e[1] == 'answer']) == 1)
+        self.assertFalse(monitor.seen)
+        monitor.tick(frame(200))
+        monitor.tick(frame(200))
+        self.pump(monitor, frame(200), lambda: len([e for e in self.events if e[1] == 'answer']) == 2)
+        self.assertEqual(snapshots, [set(), set()])
+        self.assertEqual(self.events[-1][2][0].answer_text, '乙')
+
 
 if __name__ == "__main__":
     unittest.main()
